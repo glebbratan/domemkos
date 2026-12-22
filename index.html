@@ -26,10 +26,10 @@ small,.hash{color:#98a0b5;word-break:break-all}
 <select id="type"><option>пополнить</option><option>купить</option><option>продать</option></select>
 <input id="user" placeholder="Ник">
 <input id="amount" placeholder="Сумма (звёзды, а для продажи DMK)" inputmode="decimal">
-<button id="make">Посчитать</button>
+<input id="token" type="password" placeholder="Токен GitHub (вводится один раз)">
+<button id="make">Провести операцию</button>
 <div id="msg"></div>
-<textarea id="line" rows="5" readonly placeholder="Здесь появится строка для blockchain.txt"></textarea>
-<small>Скопируй строку в конец blockchain.txt на GitHub и нажми Commit. Сайт обновится через пару минут. Следующую операцию делай после обновления.</small>
+<small>Токен сохраняется только в этом браузере. Не вводи его на чужих устройствах.</small>
 </div>
 </details>
 <script>
@@ -136,20 +136,51 @@ $("unlock").onclick = async () => {
   if(h !== PASS_HASH){ $("pass").value = ""; $("pass").placeholder = "Неверный пароль"; return; }
   $("lock").hidden = true; $("admin").hidden = false;
 };
+// репозиторий определяется по адресу сайта: ник.github.io/репозиторий/
+const owner = location.hostname.split(".")[0];
+const repo = location.pathname.split("/").filter(p => p && !p.endsWith(".html"))[0] || location.hostname;
+const API = `https://api.github.com/repos/${owner}/${repo}/contents/blockchain.txt`;
+
+const toBase64 = t => btoa(Array.from(new TextEncoder().encode(t), c => String.fromCharCode(c)).join(""));
+const fromBase64 = t => new TextDecoder().decode(Uint8Array.from(atob(t.replace(/\s/g, "")), c => c.charCodeAt(0)));
+
+try{ $("token").value = localStorage.getItem("token") || ""; }catch(e){}
+
 $("make").onclick = async () => {
-  $("msg").textContent = ""; $("line").value = "";
+  $("make").disabled = true; $("msg").textContent = "Записываю…";
   try{
-    const {state, prev, n} = await read();
-    const type = $("type").value, user = $("user").value.trim().toLowerCase();
+    const token = $("token").value.trim();
+    if(!token) throw new Error("Вставь токен GitHub");
+    const user = $("user").value.trim().toLowerCase(), type = $("type").value;
     if(!user) throw new Error("Впиши ник");
     const amount = parse($("amount").value);
+    const headers = {Authorization:"Bearer " + token, Accept:"application/vnd.github+json"};
+
+    // берём свежий файл прямо из репозитория, а не с сайта
+    const r = await fetch(API + "?ref=main", {headers, cache:"no-store"});
+    let old = "", sha;
+    if(r.ok){
+      const file = await r.json();
+      if(file.size && !file.content) throw new Error("Файл слишком большой");
+      old = fromBase64(file.content); sha = file.sha;
+    } else if(r.status !== 404) throw new Error("GitHub ответил " + r.status + ", проверь токен");
+
+    const {state, prev, n} = await replay(old);
     const got = apply(state, type, user, amount);
-    const b = {n:n + 1, time:new Date().toISOString().slice(0, 19), type, user,
-               amount:fmt(amount), got:fmt(got), prev};
-    b.hash = await hashOf(b);
-    $("line").value = JSON.stringify(b);
-    $("msg").textContent = "Результат: " + fmt(got);
+    const block = {n:n + 1, time:new Date().toISOString().slice(0, 19), type, user,
+                   amount:fmt(amount), got:fmt(got), prev};
+    block.hash = await hashOf(block);
+    const text = old + (old && !old.endsWith("\n") ? "\n" : "") + JSON.stringify(block) + "\n";
+
+    const w = await fetch(API, {method:"PUT", headers,
+      body:JSON.stringify({message:`${type} ${user}`, content:toBase64(text), sha, branch:"main"})});
+    if(!w.ok) throw new Error("Не записалось, GitHub ответил " + w.status + ". Проверь права токена и попробуй ещё раз");
+
+    try{ localStorage.setItem("token", token); }catch(e){}
+    $("amount").value = "";
+    $("msg").textContent = `Готово: ${fmt(got)}. Курс теперь ${priceOf(state.supply).toFixed(4)}. На сайте появится через пару минут.`;
   }catch(e){ $("msg").textContent = e.message; }
+  $("make").disabled = false;
 };
 show();
 </script>
