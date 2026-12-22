@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DOMEMKOS</title>
+<style>
+body{margin:0 auto;max-width:640px;padding:16px;font-family:system-ui,sans-serif;background:#0f1117;color:#eee}
+.card{background:#1a1e29;border-radius:12px;padding:16px;margin:12px 0}
+.price{font-size:40px;font-weight:700;color:#ffd04a}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px 4px;border-bottom:1px solid #2c3242}
+input,select,button,textarea{font:inherit;width:100%;box-sizing:border-box;padding:10px;margin:4px 0;border-radius:8px;border:1px solid #39415a;background:#0f1117;color:#eee}
+button{background:#ffd04a;color:#111;font-weight:700;cursor:pointer}
+small,.hash{color:#98a0b5;word-break:break-all}
+</style>
+</head>
+<body>
+<h1>Биржа DOMEMKOS</h1>
+<div class="card">Курс 1 DMK<div class="price" id="price">…</div><div id="totals"></div></div>
+<div class="card"><h3>График курса</h3><svg id="chart" viewBox="0 0 600 160" width="100%"></svg></div>
+<div class="card"><h3>Кошельки</h3><table id="users"></table></div>
+<div class="card"><h3>Блокчейн</h3><a href="blockchain.txt" style="color:#ffd04a">blockchain.txt</a><div class="hash" id="last"></div></div>
+<details class="card"><summary>Для админа: новая операция</summary>
+<div id="lock"><input id="pass" type="password" placeholder="Пароль"><button id="unlock">Войти</button></div>
+<div id="admin" hidden>
+<select id="type"><option>пополнить</option><option>купить</option><option>продать</option></select>
+<input id="user" placeholder="Ник">
+<input id="amount" placeholder="Сумма (звёзды, а для продажи DMK)" inputmode="decimal">
+<button id="make">Посчитать</button>
+<div id="msg"></div>
+<textarea id="line" rows="5" readonly placeholder="Здесь появится строка для blockchain.txt"></textarea>
+<small>Скопируй строку в конец blockchain.txt на GitHub и нажми Commit. Сайт обновится через пару минут. Следующую операцию делай после обновления.</small>
+</div>
+</details>
+<script>
+const M = 1000000n;
+const $ = id => document.getElementById(id);
+
+// числа хранятся целыми миллионными долями, чтобы не было ошибок округления
+function parse(s){
+  const m = /^(\d{1,10})(?:\.(\d{1,6}))?$/.exec(String(s).trim().replace(",", "."));
+  if(!m) throw new Error("Нужно число, не больше 6 знаков после точки");
+  return BigInt(m[1]) * M + BigInt((m[2] || "").padEnd(6, "0"));
+}
+const fmt = x => `${x / M}.${String(x % M).padStart(6, "0")}`;
+function isqrt(n){
+  let x = n, y = (x + 1n) / 2n;
+  while(y < x){ x = y; y = (x + n / x) / 2n; }
+  return x;
+}
+const priceOf = supply => Number(100000000n + supply) / 1e8;
+const newState = () => ({supply:0n, bank:0n, users:new Map()});
+
+function apply(st, type, name, amount){
+  if(!st.users.has(name)) st.users.set(name, {stars:0n, coins:0n});
+  const u = st.users.get(name), P = 100000000n + st.supply;
+  if(amount <= 0n) throw new Error("Число должно быть больше нуля");
+  if(type === "пополнить"){ u.stars += amount; return amount; }
+  if(type === "купить"){
+    if(amount > u.stars) throw new Error("Не хватает звёзд, есть " + fmt(u.stars));
+    const coins = isqrt(P * P + amount * 200000000n) - P;
+    if(coins <= 0n) throw new Error("Слишком маленькая сумма");
+    u.stars -= amount; u.coins += coins; st.supply += coins; st.bank += amount;
+    return coins;
+  }
+  if(type === "продать"){
+    if(amount > u.coins) throw new Error("Не хватает монет, есть " + fmt(u.coins));
+    const stars = (2n * amount * P - amount * amount) / 200000000n;
+    u.coins -= amount; u.stars += stars; st.supply -= amount; st.bank -= stars;
+    return stars;
+  }
+  throw new Error("Неизвестная операция");
+}
+
+async function hashOf(b){
+  const text = "{" + Object.keys(b).filter(k => k !== "hash").sort()
+    .map(k => JSON.stringify(k) + ": " + JSON.stringify(b[k])).join(", ") + "}";
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(d)].map(x => x.toString(16).padStart(2, "0")).join("");
+}
+
+async function replay(text){
+  const state = newState(), prices = [1];
+  let prev = "0".repeat(64), n = 0;
+  for(const line of text.split("\n").filter(l => l.trim())){
+    n++;
+    const b = JSON.parse(line);
+    if(b.n !== n || b.prev !== prev || b.hash !== await hashOf(b))
+      throw new Error("Блокчейн повреждён или подделан: строка " + n);
+    if(apply(state, b.type, b.user, parse(b.amount)) !== parse(b.got))
+      throw new Error("Расчёт не сходится: строка " + n);
+    prev = b.hash;
+    prices.push(priceOf(state.supply));
+  }
+  return {state, prices, prev, n};
+}
+
+async function read(){
+  const r = await fetch("blockchain.txt?t=" + Date.now(), {cache:"no-store"});
+  if(r.status === 404) return replay("");
+  if(!r.ok) throw new Error("Не удалось загрузить blockchain.txt");
+  return replay(await r.text());
+}
+
+function row(table, cells, tag){
+  const tr = table.insertRow();
+  for(const c of cells){
+    const td = document.createElement(tag || "td");
+    td.textContent = c; tr.appendChild(td);
+  }
+}
+
+async function show(){
+  try{
+    const {state, prices, prev, n} = await read();
+    $("price").textContent = priceOf(state.supply).toFixed(4) + " ⭐";
+    $("totals").textContent = `Выпущено ${fmt(state.supply)} DMK, в банке ${fmt(state.bank)} ⭐`;
+    const t = $("users"); t.textContent = "";
+    row(t, ["Ник", "DMK", "Свободно ⭐"], "th");
+    for(const [name, u] of state.users) row(t, [name, fmt(u.coins), fmt(u.stars)]);
+    const lo = Math.min(...prices), span = (Math.max(...prices) - lo) || 1;
+    const pts = (prices.length > 1 ? prices : [1, 1])
+      .map((p, i, a) => `${i * 600 / (a.length - 1)},${150 - (p - lo) / span * 140}`).join(" ");
+    $("chart").innerHTML = `<polyline points="${pts}" fill="none" stroke="#ffd04a" stroke-width="3"/>`;
+    $("last").textContent = n ? "Последний хэш: " + prev : "Операций пока нет";
+  }catch(e){
+    $("price").textContent = "ошибка";
+    $("totals").textContent = e.message;
+  }
+}
+
+const PASS_HASH = "2dd2c54e2d5098417af7e4b2d5487862d4abf8a78180f48d0a4b68492d9d89da";
+$("unlock").onclick = async () => {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode($("pass").value));
+  const h = [...new Uint8Array(d)].map(x => x.toString(16).padStart(2, "0")).join("");
+  if(h !== PASS_HASH){ $("pass").value = ""; $("pass").placeholder = "Неверный пароль"; return; }
+  $("lock").hidden = true; $("admin").hidden = false;
+};
+$("make").onclick = async () => {
+  $("msg").textContent = ""; $("line").value = "";
+  try{
+    const {state, prev, n} = await read();
+    const type = $("type").value, user = $("user").value.trim().toLowerCase();
+    if(!user) throw new Error("Впиши ник");
+    const amount = parse($("amount").value);
+    const got = apply(state, type, user, amount);
+    const b = {n:n + 1, time:new Date().toISOString().slice(0, 19), type, user,
+               amount:fmt(amount), got:fmt(got), prev};
+    b.hash = await hashOf(b);
+    $("line").value = JSON.stringify(b);
+    $("msg").textContent = "Результат: " + fmt(got);
+  }catch(e){ $("msg").textContent = e.message; }
+};
+show();
+</script>
+</body>
+</html>
